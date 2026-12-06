@@ -39,6 +39,34 @@
         && d == request.resource.data.activityId + '__' + smMyNo());
       allow delete: if smTeacher();
     }
+    // ── 활동 자료함 모둠 공통 자료 (sm_teams · sm_teammap) ──
+    match /sm_teams/{d} {
+      allow get: if smTeacher() || (smHasClaim() && smMyNo() in resource.data.members);
+      allow list: if smTeacher();
+      allow create: if smTeacher() || (smHasClaim()
+        && request.resource.data.leader == smMyNo()
+        && smMyNo() in request.resource.data.members
+        && request.resource.data.members.size() <= 10
+        && d == request.resource.data.activityId + '__' + smMyNo());
+      allow update: if smTeacher() || (smHasClaim()
+        && resource.data.leader == smMyNo()
+        && request.resource.data.leader == smMyNo()
+        && request.resource.data.activityId == resource.data.activityId
+        && smMyNo() in request.resource.data.members
+        && request.resource.data.members.size() <= 10);
+      allow delete: if smTeacher() || (smHasClaim() && resource.data.leader == smMyNo());
+    }
+    match /sm_teammap/{d} {
+      allow get: if smTeacher() || smHasClaim();
+      allow list: if smTeacher();
+      allow create: if smTeacher() || (smHasClaim()
+        && request.resource.data.leader == smMyNo()
+        && d == request.resource.data.activityId + '__' + request.resource.data.no
+        && request.resource.data.teamId == request.resource.data.activityId + '__' + smMyNo()
+        && request.resource.data.no in getAfter(/databases/$(database)/documents/sm_teams/$(request.resource.data.teamId)).data.members);
+      allow update: if smTeacher();
+      allow delete: if smTeacher() || (smHasClaim() && resource.data.leader == smMyNo());
+    }
 ```
 
 규칙을 붙인 뒤 화면 맨 위에 빨간 오류가 없으면 됩니다. 오류가 나면 규칙 전체를 복사해서 Claude에게 보여 주세요.
@@ -70,5 +98,6 @@ Code.gs를 고친 뒤에는 '배포 관리 → 수정 → 새 버전'으로 다�
 - 파일은 **PDF만** 받습니다(20MB까지). 한글·PPT는 'PDF로 저장', 사진은 'PDF로 인쇄'.
 - 학생은 한 번 들어오면 그 폰에서는 다시 묻지 않습니다. 코드를 잊으면 선생님이 코드표를 다시 보면 됩니다.
 - 마감이 지나면 학생은 고칠 수 없고, 선생님은 언제든 넣고 지울 수 있습니다.
+- **모둠 공통 PDF**: 활동을 만들 때 '모둠 공통 PDF 받기'를 켜면, 모둠 대표 한 명이 PDF를 올리고 같은 반 명단에서 모둠원을 고릅니다. 파일은 드라이브에 한 번만 저장되고 모둠원 모두의 화면·학생별 서류철·엑셀·종합 PDF에 들어갑니다. 모둠원은 보기만 할 수 있고, 바꾸기는 대표와 선생님만 합니다. 이미 다른 모둠에 든 학생은 고를 수 없습니다(10명까지). 선생님은 학생 카드를 눌러 [이 모둠 해제]로 정리할 수 있습니다.
 - 새 학년도에는 [명단·설정] → ④ 학년도를 바꾸면 새로 시작하고, 지난 학년도 자료는 그대로 남습니다.
 - 스캔한 PDF는 글을 뽑을 수 없어 '글 없음'으로 표시되지만, 종합 PDF에는 그대로 붙고 Claude는 그림으로 읽습니다.

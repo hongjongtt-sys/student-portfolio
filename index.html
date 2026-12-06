@@ -199,7 +199,7 @@ h2,h3{font-family:var(--font-title)}
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
 import { getAuth, signInAnonymously, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-import { getFirestore, doc, collection, getDoc, getDocs, setDoc, deleteDoc, query, where } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getFirestore, doc, collection, getDoc, getDocs, setDoc, deleteDoc, query, where, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
 /* 우리 반 게시판과 같은 Firebase 프로젝트를 쓴다. 이 앱의 컬렉션은 모두 sm_ 로 시작한다. */
 const firebaseConfig = {
@@ -301,6 +301,44 @@ const groupsOfStudent = no => CFG.groups.filter(g => (g.nos || []).includes(no))
 const actsOfStudent = no => { const gs = new Set(groupsOfStudent(no).map(g => g.id)); return ACTS.filter(a => (a.groupIds || []).some(id => gs.has(id))); };
 const actLabel = a => a.area === '교과' ? (a.subject || '교과') : a.area;
 
+/* ───────── 모둠 공통 자료 (sm_teams · sm_teammap) ─────────
+   대표 1명이 PDF를 올리고 모둠원을 고른다. 파일은 한 번만 저장하고, 모둠원은 sm_teammap(활동__학번)으로 그 모둠을 가리킨다.
+   모둠원은 보기만, 바꾸기는 대표와 선생님만. 이미 다른 모둠에 든 학생은 고를 수 없다(서버 규칙에서도 막음). */
+const MAX_TEAM = 10;
+const teamOnly = a => !!a.teamFile && !a.questions.length && !a.needFile;
+const teamDocId = (aid, leader) => `${aid}__${leader}`;
+async function teamMapOf(aid, no) {
+  try { const m = await getDoc(doc(db, 'sm_teammap', subId(aid, no))); return m.exists() ? m.data() : null; } catch { return null; }
+}
+async function teamOf(aid, no) {           // 그 학생이 든 모둠(없으면 null)
+  const m = await teamMapOf(aid, no); if (!m) return null;
+  try { const t = await getDoc(doc(db, 'sm_teams', m.teamId)); return t.exists() ? t.data() : null; } catch { return null; }
+}
+async function teamsOfAct(aid) {           // 선생님: 학번 → 모둠
+  const s = await getDocs(query(collection(db, 'sm_teams'), where('activityId', '==', aid)));
+  const m = {}; s.docs.forEach(d => { const v = d.data(); (v.members || []).forEach(n => { m[n] = v; }); }); return m;
+}
+async function saveTeam(a, leader, members, files, old) {
+  const b = writeBatch(db), id = teamDocId(a.id, leader);
+  b.set(doc(db, 'sm_teams', id), { activityId: a.id, year: CFG.year, leader, members, files, by: IS_T ? 'teacher' : 'student', at: Date.now() });
+  const prev = old?.members || [];
+  for (const n of prev) if (!members.includes(n)) b.delete(doc(db, 'sm_teammap', subId(a.id, n)));
+  for (const n of members) if (!prev.includes(n)) b.set(doc(db, 'sm_teammap', subId(a.id, n)), { activityId: a.id, year: CFG.year, no: n, teamId: id, leader });
+  await b.commit();
+}
+async function deleteTeam(t, trashFiles = true) {
+  const b = writeBatch(db);
+  for (const n of t.members || []) b.delete(doc(db, 'sm_teammap', subId(t.activityId, n)));
+  b.delete(doc(db, 'sm_teams', teamDocId(t.activityId, t.leader)));
+  await b.commit();
+  if (trashFiles) for (const f of t.files || []) { try { await callScript({ action: 'trash', id: f.id, no: t.leader }); } catch {} }
+}
+function teamBlockHTML(t, { links = false } = {}) {
+  if (!t) return '';
+  return `<div class="q"><div class="qq">모둠 공통 자료 <span class="muted">· 대표 ${esc(t.leader)} · 모둠원 ${esc((t.members || []).join(', '))}</span></div>
+    ${(t.files || []).map(f => `<div class="file"><span class="ft">PDF</span>${links && f.url ? `<a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : esc(f.name)}<small>${f.pages ? f.pages + '쪽' : ''}${f.text ? '' : ' · 글 없음'}</small></div>`).join('') || '<div class="aa">파일 없음</div>'}</div>`;
+}
+
 /* ───────── 드라이브(Apps Script) ───────── */
 async function callScript(payload) {
   if (!CFG?.scriptUrl) throw new Error('선생님이 아직 드라이브를 연결하지 않았어요. (명단·설정 탭)');
@@ -382,7 +420,7 @@ function teacherLogin() {
 }
 
 const UI = { tab: '진로', subj: null, actId: null, sel: null, grp: null, stu: null };
-let CUR_SUBS = {};
+let CUR_SUBS = {}, CUR_TEAMS = {};
 async function teacherStart() {
   app.innerHTML = `<div class="center"><div class="loading">자료함 여는 중…</div></div>`;
   if (!(await loadCfg())) { CFG = { year: new Date().getFullYear(), scriptUrl: '', groups: [] }; await saveCfg(); UI.tab = '명단'; }
@@ -419,6 +457,7 @@ async function renderArea() {
   if (!UI.actId && list[0]) UI.actId = list[0].id;
   const act = ACTS.find(a => a.id === UI.actId);
   if (act) CUR_SUBS = await subsOfAct(act.id);
+  CUR_TEAMS = act && act.teamFile ? await teamsOfAct(act.id).catch(() => ({})) : {};
   const side = `<div class="side"><h3>${area} 활동</h3>
     ${subjects.length ? `<div class="subj"><button class="chip ${!UI.subj ? 'on' : ''}" data-subj="">전체</button>${subjects.map(s => `<button class="chip ${UI.subj === s ? 'on' : ''}" data-subj="${esc(s)}">${esc(s)}</button>`).join('')}</div>` : ''}
     <div class="alist">${list.map(a => {
@@ -431,12 +470,14 @@ async function renderArea() {
     mid = `<div class="mid"><div class="empty">${CFG.groups.length ? `아직 ${area} 활동이 없어요.<br>왼쪽 <b>+ 새 활동 만들기</b>로 시작하세요.` : `먼저 <b>명단·설정</b> 탭에서 반·동아리 명단을 넣어 주세요.`}</div></div>`;
   } else {
     const nos = studentsOfAct(act);
-    const subs = CUR_SUBS;
-    const nStu = nos.filter(n => subs[n] && subs[n].by !== 'teacher').length, nT = nos.filter(n => subs[n]?.by === 'teacher').length, nNone = nos.length - nStu - nT;
+    const subs = CUR_SUBS, teams = CUR_TEAMS, tOnly = teamOnly(act);
+    const got = n => subs[n] || (tOnly && teams[n]);
+    const byT = n => subs[n] ? subs[n].by === 'teacher' : teams[n]?.by === 'teacher';
+    const nStu = nos.filter(n => got(n) && !byT(n)).length, nT = nos.filter(n => got(n) && byT(n)).length, nNone = nos.length - nStu - nT;
     const pct = nos.length ? Math.round((nStu + nT) / nos.length * 100) : 0;
     mid = `<div class="mid">
       <div class="head"><div><h2>${esc(act.title)}</h2>
-        <div class="meta">${esc(act.groupIds.map(id => groupById(id)?.name).filter(Boolean).join(', '))} · ${act.questions.length ? `질문 ${act.questions.length}개` : '질문 없음'}${act.needFile ? ' + PDF' : ''}${act.due ? ` · 마감 ${fmtDue(act.due)}` : ''}</div></div>
+        <div class="meta">${esc(act.groupIds.map(id => groupById(id)?.name).filter(Boolean).join(', '))} · ${act.questions.length ? `질문 ${act.questions.length}개` : '질문 없음'}${act.needFile ? ' + PDF' : ''}${act.teamFile ? ` + 모둠 PDF (${new Set(Object.values(CUR_TEAMS)).size}모둠)` : ''}${act.due ? ` · 마감 ${fmtDue(act.due)}` : ''}</div></div>
         <div class="sp"></div>
         <button class="btn" id="qrBtn">QR 띄우기</button><button class="btn" id="inBtn">자료 들이기</button>
         <button class="btn" id="xlBtn">엑셀</button><button class="btn dark" id="pdfBtn">종합 PDF</button>
@@ -447,13 +488,13 @@ async function renderArea() {
         <span class="k"><span class="dot" style="border:1.5px dashed #8a7543"></span>안 냄 ${nNone}</span>
         <div class="bar"><i style="width:${pct}%"></i></div><b>${nStu + nT}/${nos.length}</b></div>
       ${nos.length ? `<div class="grid">${nos.map(n => {
-        const s = subs[n];
-        const src = !s ? '안 냄' : s.by === 'teacher' ? (s.via || '올림') : [s.answers?.some(x => x) ? '글' : '', s.files?.length ? 'PDF' : ''].filter(Boolean).join('+') || '제출';
-        return `<button class="card ${!s ? 'none' : ''} ${UI.sel === n ? 'sel' : ''}" data-no="${n}" aria-label="${n} ${src}"><span class="no">${n}</span><div class="src">${esc(src)}</div>${s ? (s.by === 'teacher' ? '<div class="stamp blue">대리<br>접수</div>' : '<div class="stamp">접수</div>') : ''}</button>`;
+        const s = subs[n], t = teams[n];
+        const src = [!s ? (tOnly ? '' : t ? '개인 안 냄' : '안 냄') : s.by === 'teacher' ? (s.via || '올림') : [s.answers?.some(x => x) ? '글' : '', s.files?.length ? 'PDF' : ''].filter(Boolean).join('+') || '제출', t ? '모둠' : ''].filter(Boolean).join('+') || '안 냄';
+        return `<button class="card ${!got(n) ? 'none' : ''} ${UI.sel === n ? 'sel' : ''}" data-no="${n}" aria-label="${n} ${src}"><span class="no">${n}</span><div class="src">${esc(src)}</div>${got(n) ? (byT(n) ? '<div class="stamp blue">대리<br>접수</div>' : '<div class="stamp">접수</div>') : ''}</button>`;
       }).join('')}</div>` : `<div class="empty">대상 학생이 없어요. 활동의 대상 반을 확인해 주세요.</div>`}
       <p class="hint" style="margin-top:14px">학생 주소: <span style="font-family:var(--mono)">${esc(actLink(act))}</span></p>
     </div>`;
-    right = `<aside class="right" aria-live="polite"><div class="clip"></div>${subDetailHTML(act, UI.sel, subs[UI.sel])}</aside>`;
+    right = `<aside class="right" aria-live="polite"><div class="clip"></div>${subDetailHTML(act, UI.sel, subs[UI.sel], teams[UI.sel])}</aside>`;
   }
   app.innerHTML = shell(`<div class="three">${side}${mid}${right}</div>`, areaColor(area));
   bindShell();
@@ -469,20 +510,29 @@ async function renderArea() {
   $('#editAct').onclick = () => editActivity(act, area);
   bindDetail(act);
 }
-function subDetailHTML(act, no, s) {
+function subDetailHTML(act, no, s, team) {
   if (!no) return `<h3>학생을 눌러 보세요</h3><p class="hint">카드를 누르면 낸 내용이 여기에 펼쳐져요. 빨간 '접수'는 학생이 직접 낸 것, 파란 '대리 접수'는 선생님이 올린 것이에요.</p>`;
   const nm = ROSTER[no]?.name || '';
-  if (!s) return `<div class="who2"><span class="no">${no}</span><span class="meta">${esc(nm)} · 아직 안 냄</span></div>
-    <p class="hint">메일·구글폼·카톡으로 받았다면 '자료 들이기'에서 올려 주세요.</p><button class="btn" data-addfor="${no}">이 학생 자료 올리기</button>`;
+  const tb = act.teamFile ? (team ? teamBlockHTML(team, { links: true }) + `<div class="row" style="margin-top:6px"><button class="btn sm danger" data-tdel="${no}">이 모둠 해제</button></div>` : '<p class="hint">모둠 공통 자료: 아직 어느 모둠에도 들지 않았어요.</p>') : '';
+  if (!s) return `<div class="who2"><span class="no">${no}</span><span class="meta">${esc(nm)} · ${team && teamOnly(act) ? '모둠 자료 제출' : team ? '개인 자료 안 냄 · 모둠 자료 있음' : '아직 안 냄'}</span></div>
+    ${tb}
+    ${teamOnly(act) ? '' : `<p class="hint">메일·구글폼·카톡으로 받았다면 '자료 들이기'에서 올려 주세요.</p><button class="btn" data-addfor="${no}">이 학생 자료 올리기</button>`}`;
   return `<div class="who2"><span class="no">${no}</span><span class="meta">${esc(nm)} · ${s.by === 'teacher' ? `선생님이 올림${s.via ? ' (' + esc(s.via) + ')' : ''}` : '학생 제출'} · ${fmtAt(s.at)}</span></div>
     ${act.questions.map((q, i) => `<div class="q"><div class="qq">${i + 1}. ${esc(q)}</div><div class="aa">${esc(s.answers?.[i] || '—')}</div></div>`).join('')}
     ${(s.extra || []).map(x => `<div class="q"><div class="qq">${esc(x.q)}</div><div class="aa">${esc(x.a || '—')}</div></div>`).join('')}
     ${s.files?.length ? `<div class="q"><div class="qq">첨부</div>${s.files.map(f => `<div class="file"><span class="ft">PDF</span>${f.url ? `<a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>` : esc(f.name)}<small>${f.pages ? f.pages + '쪽' : ''}${f.text ? '' : ' · 글 없음'}</small></div>`).join('')}
       ${s.files.some(f => !f.text) ? '<p class="hint">\'글 없음\'은 스캔·사진 PDF예요. 종합 PDF에는 그대로 붙고, Claude는 그림으로 읽어요.</p>' : ''}</div>` : ''}
+    ${tb}
     <div class="row" style="margin-top:12px"><button class="btn sm" data-addfor="${no}">파일 더 올리기</button><button class="btn sm danger" id="delSub">이 제출 지우기</button></div>`;
 }
 function bindDetail(act) {
   document.querySelectorAll('[data-addfor]').forEach(b => b.onclick = () => intake(act, b.dataset.addfor));
+  document.querySelectorAll('[data-tdel]').forEach(b => b.onclick = async () => {
+    const t = CUR_TEAMS[b.dataset.tdel]; if (!t) return;
+    if (!confirm(`대표 ${t.leader}의 모둠(${t.members.join(', ')})을 해제할까요?\n모둠 공통 파일은 드라이브 휴지통으로 가요.`)) return;
+    try { await deleteTeam(t); toast('모둠을 해제했어요'); } catch (e) { toast('해제하지 못했어요: ' + e.message); }
+    renderArea();
+  });
   const d = $('#delSub'); if (d) d.onclick = async () => {
     if (!confirm(`${UI.sel} 학생의 이 활동 제출을 지울까요? (드라이브의 파일은 휴지통으로 가요)`)) return;
     const s = CUR_SUBS[UI.sel];
@@ -502,7 +552,7 @@ function showQR(act) {
 
 /* ── 활동 만들기·고치기 ── */
 function editActivity(act, area) {
-  const a = act ? structuredClone(act) : { id: rid(), year: CFG.year, area, subject: area === '교과' ? (UI.subj || '') : '', title: '', groupIds: [], questions: [], needFile: area === '동아리' || area === '교과', due: '', createdAt: Date.now() };
+  const a = act ? structuredClone(act) : { id: rid(), year: CFG.year, area, subject: area === '교과' ? (UI.subj || '') : '', title: '', groupIds: [], questions: [], needFile: area === '동아리' || area === '교과', teamFile: false, due: '', createdAt: Date.now() };
   const kindFor = { '자율': ['담임'], '진로': ['담임'], '동아리': ['동아리'], '교과': ['교과'] }[area];
   const gs = CFG.groups.slice().sort((x, y) => (kindFor.includes(y.kind) - kindFor.includes(x.kind)));
   const m = modal(`<h3>${act ? '활동 고치기' : `새 ${area} 활동`}</h3>
@@ -514,7 +564,8 @@ function editActivity(act, area) {
     <label class="f" for="aQ">질문 (한 줄에 하나)</label>
     <textarea id="aQ" rows="6" placeholder="관심 있는 분야와 그 이유&#10;탐구한 내용&#10;새로 알게 된 점">${esc(a.questions.join('\n'))}</textarea>
     <div class="row" style="margin-top:6px"><button class="btn sm" id="aImp">질문지 올리기 (엑셀·PDF)</button><span class="hint">올리면 질문 후보가 위 칸에 들어가요. 확인하고 고쳐 주세요.</span></div>
-    <label class="f"><input type="checkbox" id="aF" ${a.needFile ? 'checked' : ''}> PDF 파일도 받기 (보고서·발표 자료)</label>
+    <label class="f"><input type="checkbox" id="aF" ${a.needFile ? 'checked' : ''}> 개인 PDF 받기 (보고서·발표 자료)</label>
+    <label class="f"><input type="checkbox" id="aTF" ${a.teamFile ? 'checked' : ''}> 모둠 공통 PDF 받기 <span class="muted">(대표 1명이 올리고 모둠원을 고르면 모둠원 모두에게 들어가요)</span></label>
     ${act && Object.keys(CUR_SUBS).length ? '<p class="warnline">이미 낸 학생이 있어요. 질문 순서를 바꾸면 기존 답과 질문이 어긋나니, 끝에 더하는 것만 권해요.</p>' : ''}
     <div class="mbtns">${act ? '<button class="btn danger" id="aDel">활동 지우기</button><div class="sp"></div>' : ''}<button class="btn ghost" id="aX">취소</button><button class="btn dark" id="aOk">저장</button></div>`, { wide: true });
   m.querySelector('#aX').onclick = () => m.remove();
@@ -527,6 +578,7 @@ function editActivity(act, area) {
     const n = Object.keys(CUR_SUBS).length;
     if (!confirm(n ? `낸 자료 ${n}건이 있어요. 활동과 제출 기록을 모두 지울까요? (드라이브 파일은 남아요)` : '이 활동을 지울까요?')) return;
     for (const no of Object.keys(CUR_SUBS)) await deleteDoc(doc(db, 'sm_subs', subId(act.id, no)));
+    try { const ts = [...new Set(Object.values(await teamsOfAct(act.id)))]; for (const t of ts) await deleteTeam(t, false); } catch {}
     await deleteDoc(doc(db, 'sm_activities', act.id));
     ACTS = ACTS.filter(x => x.id !== act.id); UI.actId = null; m.remove(); toast('지웠어요'); renderT();
   };
@@ -537,10 +589,11 @@ function editActivity(act, area) {
     a.due = m.querySelector('#aD').value;
     a.questions = m.querySelector('#aQ').value.split('\n').map(s => s.trim()).filter(Boolean);
     a.needFile = m.querySelector('#aF').checked;
+    a.teamFile = m.querySelector('#aTF').checked;
     if (!a.title) return toast('활동 이름을 써 주세요');
     if (area === '교과' && !a.subject) return toast('과목을 써 주세요');
     if (!a.groupIds.length) return toast('대상 반을 하나 이상 골라 주세요');
-    if (!a.questions.length && !a.needFile) return toast('질문을 쓰거나 PDF 받기를 켜 주세요');
+    if (!a.questions.length && !a.needFile && !a.teamFile) return toast('질문을 쓰거나 PDF 받기를 켜 주세요');
     await setDoc(doc(db, 'sm_activities', a.id), a);
     const i = ACTS.findIndex(x => x.id === a.id); if (i >= 0) ACTS[i] = a; else ACTS.unshift(a);
     UI.actId = a.id; if (area === '교과') UI.subj = a.subject; m.remove(); toast('저장했어요'); renderT();
@@ -684,16 +737,18 @@ async function renderStudents() {
   if (UI.stu) {
     const subs = await subsOfStudent(UI.stu);
     const acts = actsOfStudent(UI.stu);
+    const teams = {}; await Promise.all(acts.filter(a => a.teamFile).map(async a => { const t = await teamOf(a.id, UI.stu); if (t) teams[a.id] = t; }));
     const buckets = {};
     acts.forEach(a => { const k = actLabel(a); (buckets[k] = buckets[k] || { area: a.area, list: [] }).list.push(a); });
     const keys = Object.keys(buckets).sort((x, y) => AREAS.indexOf(buckets[x].area) - AREAS.indexOf(buckets[y].area));
     colsHtml = keys.length ? `<div class="cols">${keys.map(k => {
-      const b = buckets[k]; const got = b.list.filter(a => subs[a.id]).length;
+      const b = buckets[k]; const got = b.list.filter(a => subs[a.id] || (teamOnly(a) && teams[a.id])).length;
       return `<div class="col" style="--c:${areaColor(b.area)}"><h4>${esc(k)}<span>${got}/${b.list.length}건</span></h4>${b.list.map(a => {
-        const s = subs[a.id];
+        const s = subs[a.id], tm = teams[a.id];
+        if (!s && tm) return `<div class="it"><b>${esc(a.title)}</b><span>모둠 자료 · 대표 ${esc(tm.leader)}</span><details><summary>내용 보기</summary>${teamBlockHTML(tm, { links: true })}</details></div>`;
         if (!s) return `<div class="it miss"><b>${esc(a.title)}</b><span>안 냄${a.due ? ' · 마감 ' + a.due.slice(5).replace('-', '/') : ''}</span></div>`;
         return `<div class="it"><b>${esc(a.title)}</b><span>${s.by === 'teacher' ? `선생님이 올림${s.via ? ' · ' + esc(s.via) : ''}` : '학생 제출'} · ${fmtAt(s.at)}${s.files?.length ? ` · PDF ${s.files.reduce((t, f) => t + (f.pages || 0), 0)}쪽` : ''}</span>
-          <details><summary>내용 보기</summary>${a.questions.map((q, i) => `<div class="q"><div class="qq">${i + 1}. ${esc(q)}</div><div class="aa">${esc(s.answers?.[i] || '—')}</div></div>`).join('')}${(s.files || []).map(f => `<div class="file"><span class="ft">PDF</span><a href="${esc(f.url || '#')}" target="_blank" rel="noopener">${esc(f.name)}</a></div>`).join('')}</details></div>`;
+          <details><summary>내용 보기</summary>${a.questions.map((q, i) => `<div class="q"><div class="qq">${i + 1}. ${esc(q)}</div><div class="aa">${esc(s.answers?.[i] || '—')}</div></div>`).join('')}${(s.files || []).map(f => `<div class="file"><span class="ft">PDF</span><a href="${esc(f.url || '#')}" target="_blank" rel="noopener">${esc(f.name)}</a></div>`).join('')}${teamBlockHTML(tm, { links: true })}</details></div>`;
       }).join('')}</div>`;
     }).join('')}</div>` : `<div class="empty">이 학생에게 내준 활동이 아직 없어요.</div>`;
   }
@@ -728,20 +783,28 @@ async function gatherSubs(nos, acts) {
   else { for (const n of nos) out[n] = await subsOfStudent(n); }
   return out;
 }
+async function gatherTeams(nos, acts) {   // no → {actId → team}
+  const out = {}, set = new Set(nos);
+  const list = (acts || [...new Set(nos.flatMap(n => actsOfStudent(n)))]).filter(a => a.teamFile);
+  for (const a of list) { let m = {}; try { m = await teamsOfAct(a.id); } catch {} for (const n in m) if (set.has(n)) (out[n] = out[n] || {})[a.id] = m[n]; }
+  return out;
+}
 async function exportExcel(nos, acts) {
   toast('엑셀 만드는 중…');
-  const data = await gatherSubs(nos, acts);
+  const data = await gatherSubs(nos, acts), tdata = await gatherTeams(nos, acts);
   const withName = confirm('엑셀에 학생 이름도 넣을까요?\n(Claude에 올릴 파일이면 [취소]를 눌러 학번만 넣으세요)');
   const rows = [['학번', ...(withName ? ['이름'] : []), '영역', '과목', '활동', '항목', '내용', '낸 방법']];
   for (const n of nos) {
     const acs = acts || actsOfStudent(n);
     for (const a of acs) {
-      const s = data[n]?.[a.id]; const base = [n, ...(withName ? [ROSTER[n]?.name || ''] : []), a.area, a.subject || '', a.title];
-      const how = !s ? '안 냄' : s.by === 'teacher' ? `선생님이 올림${s.via ? '(' + s.via + ')' : ''}` : '학생 제출';
-      if (!s) { rows.push([...base, '', '', how]); continue; }
+      const s = data[n]?.[a.id], tm = tdata[n]?.[a.id]; const base = [n, ...(withName ? [ROSTER[n]?.name || ''] : []), a.area, a.subject || '', a.title];
+      const how = !s ? (tm ? '모둠 자료' : '안 냄') : s.by === 'teacher' ? `선생님이 올림${s.via ? '(' + s.via + ')' : ''}` : '학생 제출';
+      const teamRows = () => (tm?.files || []).forEach(f => rows.push([...base, `모둠 파일: ${f.name} (대표 ${tm.leader} · 모둠원 ${tm.members.join(', ')})`, (f.text || '(글 없는 PDF)').slice(0, 32000), '모둠 자료']));
+      if (!s) { if (tm) teamRows(); else rows.push([...base, '', '', how]); continue; }
       a.questions.forEach((q, i) => rows.push([...base, q, s.answers?.[i] || '', how]));
       (s.extra || []).forEach(x => rows.push([...base, x.q, x.a, how]));
       (s.files || []).forEach(f => rows.push([...base, `파일: ${f.name}`, (f.text || '(글 없는 PDF)').slice(0, 32000), how]));
+      teamRows();
     }
   }
   const ws = XLSX.utils.aoa_to_sheet(rows);
@@ -785,7 +848,7 @@ async function buildPdf(nos, acts, opt, prog) {
   const out = await PDFDocument.create(); out.registerFontkit(fontkit);
   const fr = await out.embedFont(F.r, { subset: true }), fbd = await out.embedFont(F.b, { subset: true });
   prog('자료 모으는 중…');
-  const data = await gatherSubs(nos, acts);
+  const data = await gatherSubs(nos, acts), tdata = await gatherTeams(nos, acts);
   const W = 595.28, H = 841.89, M = 48, LW = W - M * 2;
   let page, y;
   const newPage = () => { page = out.addPage([W, H]); y = H - M; };
@@ -810,22 +873,24 @@ async function buildPdf(nos, acts, opt, prog) {
   for (const n of nos) {
     i++; prog(`만드는 중… ${i}/${nos.length} (${n})`);
     const acs = (acts || actsOfStudent(n)).slice().sort((a, b) => AREAS.indexOf(a.area) - AREAS.indexOf(b.area));
-    const subs = data[n] || {};
-    if (!acs.some(a => subs[a.id]) && !opt.empty) continue;
+    const subs = data[n] || {}, tms = tdata[n] || {};
+    if (!acs.some(a => subs[a.id] || tms[a.id]) && !opt.empty) continue;
     newPage();
     write(`${n}${opt.anon ? '' : ' ' + (ROSTER[n]?.name || '')}`, { font: fbd, size: 20, gap: 2 });
-    write(`${CFG.year}학년도 활동 자료 · ${acs.filter(a => subs[a.id]).length}/${acs.length}건 제출`, { size: 10, color: rgb(.4, .4, .42), gap: 8 });
+    write(`${CFG.year}학년도 활동 자료 · ${acs.filter(a => subs[a.id] || (teamOnly(a) && tms[a.id])).length}/${acs.length}건 제출`, { size: 10, color: rgb(.4, .4, .42), gap: 8 });
     rule();
     const attach = [];
     for (const a of acs) {
-      const s = subs[a.id];
-      if (!s && !opt.empty) continue;
+      const s = subs[a.id], tm = tms[a.id];
+      if (!s && !tm && !opt.empty) continue;
       write(`[${actLabel(a)}] ${a.title}`, { font: fbd, size: 13, gap: 2 });
-      if (!s) { write('안 냄', { color: rgb(.55, .5, .35), gap: 10 }); continue; }
+      const teamPart = () => { if (!tm) return; write(`모둠 공통 자료 · 대표 ${tm.leader} · 모둠원 ${tm.members.join(', ')}`, { font: fbd, size: 10.5, gap: 2 }); (tm.files || []).forEach(f => { write(`첨부: ${f.name}${f.pages ? ` (${f.pages}쪽, 뒤에 붙음)` : ''}`, { size: 9.5, color: rgb(.35, .35, .38), gap: 4 }); attach.push([a, f]); }); };
+      if (!s) { if (tm) { teamPart(); y -= 6; } else write('안 냄', { color: rgb(.55, .5, .35), gap: 10 }); continue; }
       write(`${s.by === 'teacher' ? '선생님이 올림' + (s.via ? '(' + s.via + ')' : '') : '학생 제출'} · ${fmtAt(s.at)}`, { size: 9, color: rgb(.4, .4, .42), gap: 6 });
       a.questions.forEach((q, k) => { write(`${k + 1}. ${q}`, { font: fbd, size: 10.5, gap: 1 }); write(s.answers?.[k] || '—', { gap: 6, indent: 8 }); });
       (s.extra || []).forEach(x => { write(x.q, { font: fbd, size: 10.5, gap: 1 }); write(x.a || '—', { gap: 6, indent: 8 }); });
       (s.files || []).forEach(f => { write(`첨부: ${f.name}${f.pages ? ` (${f.pages}쪽, 뒤에 붙음)` : ''}`, { size: 9.5, color: rgb(.35, .35, .38), gap: 4 }); if (f.pdf !== false) attach.push([a, f]); });
+      teamPart();
       y -= 6;
     }
     for (const [a, f] of attach) {
@@ -988,21 +1053,24 @@ function studentLogin(user) {
   $('#lGo').onclick = go; $('#lCode').onkeydown = e => { if (e.key === 'Enter') go(); };
   $('#toT').onclick = () => { saveLS('sm_teacher', true); location.href = location.pathname + '?t=1'; };
 }
-let MYSUBS = {};
+let MYSUBS = {}, MYTEAM = {};
 async function renderS() {
   const acts = actsOfStudent(ME.no);
-  MYSUBS = {};
+  MYSUBS = {}; MYTEAM = {};
   await Promise.all(acts.map(async a => { try { const s = await getDoc(doc(db, 'sm_subs', subId(a.id, ME.no))); if (s.exists()) MYSUBS[a.id] = s.data(); } catch {} }));
+  await Promise.all(acts.filter(a => a.teamFile).map(async a => { const m = await teamMapOf(a.id, ME.no); if (m) MYTEAM[a.id] = m; }));
+  const isDone = a => MYSUBS[a.id] || (teamOnly(a) && MYTEAM[a.id]);
   if (SV.actId) { const a = acts.find(x => x.id === SV.actId); if (a) return renderSForm(a); SV.actId = null; }
-  const todo = acts.filter(a => !MYSUBS[a.id] && !isPast(a.due)).sort((a, b) => (a.due || '9') < (b.due || '9') ? -1 : 1);
-  const done = acts.filter(a => MYSUBS[a.id]);
-  const missed = acts.filter(a => !MYSUBS[a.id] && isPast(a.due));
+  const todo = acts.filter(a => !isDone(a) && !isPast(a.due)).sort((a, b) => (a.due || '9') < (b.due || '9') ? -1 : 1);
+  const done = acts.filter(a => isDone(a));
+  const missed = acts.filter(a => !isDone(a) && isPast(a.due));
   const card = (a, kind) => {
     const s = MYSUBS[a.id], d = dday(a.due);
-    const sub = kind === 'todo' ? `${a.questions.length ? `질문 ${a.questions.length}개` : ''}${a.questions.length && a.needFile ? ' + ' : ''}${a.needFile ? 'PDF' : ''}${a.due ? ` · <span class="due">${d === 0 ? '오늘 마감' : 'D-' + d} (${a.due.slice(5).replace('-', '/')})</span>` : ''}`
-      : kind === 'done' ? `${fmtAt(s.at)} ${s.by === 'teacher' ? '선생님이 올림' : '제출'}${isPast(a.due) ? ' · 마감됨' : ' · 마감 전까지 고칠 수 있어요'}`
+    const what = [a.questions.length ? `질문 ${a.questions.length}개` : '', a.needFile ? 'PDF' : '', a.teamFile ? (MYTEAM[a.id] ? '모둠 PDF ✓' : '모둠 PDF') : ''].filter(Boolean).join(' + ');
+    const sub = kind === 'todo' ? `${what}${a.due ? ` · <span class="due">${d === 0 ? '오늘 마감' : 'D-' + d} (${a.due.slice(5).replace('-', '/')})</span>` : ''}`
+      : kind === 'done' ? (s ? `${fmtAt(s.at)} ${s.by === 'teacher' ? '선생님이 올림' : '제출'}` : `모둠 자료 제출됨 · 대표 ${MYTEAM[a.id].leader}`) + (isPast(a.due) ? ' · 마감됨' : ' · 마감 전까지 고칠 수 있어요')
       : '마감됨 · 안 냄';
-    return `<button class="pf" data-open="${a.id}" style="--c:${areaColor(a.area)}"><span class="tabl">${esc(actLabel(a))}</span><b>${esc(a.title)}</b><span>${sub}</span>${kind === 'done' ? `<div class="stamp ${s.by === 'teacher' ? 'blue' : ''}">${s.by === 'teacher' ? '대리<br>접수' : '접수'}</div>` : ''}</button>`;
+    return `<button class="pf" data-open="${a.id}" style="--c:${areaColor(a.area)}"><span class="tabl">${esc(actLabel(a))}</span><b>${esc(a.title)}</b><span>${sub}</span>${kind === 'done' ? `<div class="stamp ${s?.by === 'teacher' ? 'blue' : ''}">${s?.by === 'teacher' ? '대리<br>접수' : '접수'}</div>` : ''}</button>`;
   };
   app.innerHTML = `<div class="phone"><div class="phead"><div><div class="t">내 활동 자료함</div><div class="s">${CFG.year}학년도 · <b>${ME.no}</b></div></div><button id="sOut">나가기</button></div>
     <div class="plist">
@@ -1028,8 +1096,9 @@ function renderSForm(a) {
       ${locked ? '<p class="warnline" style="margin-top:10px">마감이 지나서 고칠 수 없어요.</p>' : ''}
       <div style="margin-top:12px">${a.questions.map((q, i) => `<div class="fq"><label for="sa${i}"><i>${i + 1}</i>${esc(q)}</label><textarea id="sa${i}" ${locked ? 'readonly' : ''} placeholder="여기에 써요">${esc(answers[i])}</textarea></div>`).join('')}
       ${a.needFile ? `<div class="fq"><label><i>+</i>PDF 파일</label><div id="fl"></div>
-        ${locked ? '' : `<div class="drop" id="fd" role="button" tabindex="0">PDF 파일 고르기<small>PDF만 올릴 수 있어요 · 한글·PPT는 'PDF로 저장', 사진은 'PDF로 인쇄'해서 올려 주세요 · ${MAX_FILE_MB}MB까지</small></div>`}</div>` : ''}</div>
-      ${locked ? '' : '<button class="submit" id="sGo">제출하기</button><div class="saved" id="sv">쓰던 글은 이 폰에 자동 저장돼요</div>'}
+        ${locked ? '' : `<div class="drop" id="fd" role="button" tabindex="0">PDF 파일 고르기<small>PDF만 올릴 수 있어요 · 한글·PPT는 'PDF로 저장', 사진은 'PDF로 인쇄'해서 올려 주세요 · ${MAX_FILE_MB}MB까지</small></div>`}</div>` : ''}
+      ${a.teamFile ? `<div class="fq"><label><i>◎</i>모둠 공통 PDF</label><div id="teamIn" class="hint">불러오는 중…</div></div>` : ''}</div>
+      ${locked || teamOnly(a) ? '' : '<button class="submit" id="sGo">제출하기</button><div class="saved" id="sv">쓰던 글은 이 폰에 자동 저장돼요</div>'}
       <div id="sErr" class="prog" role="alert"></div></div></div>`;
   $('#back').onclick = () => { SV.actId = null; history.replaceState(null, '', location.pathname); renderS(); };
   const pending = [];
@@ -1041,7 +1110,8 @@ function renderSForm(a) {
     el.querySelectorAll('[data-rp]').forEach(b => b.onclick = () => { pending.splice(+b.dataset.rp, 1); drawFiles(); });
   };
   drawFiles();
-  if (locked) return;
+  if (a.teamFile) renderTeamBox(a, locked);
+  if (locked || teamOnly(a)) return;
   const saveDraft = () => saveLS(dKey, { answers: a.questions.map((_, i) => $('#sa' + i).value) });
   a.questions.forEach((_, i) => $('#sa' + i).addEventListener('input', () => { saveDraft(); $('#sv').textContent = '이 폰에 임시 저장됨 · 제출하기를 눌러야 선생님께 가요'; }));
   const fd = $('#fd');
@@ -1064,6 +1134,84 @@ function renderSForm(a) {
       try { localStorage.removeItem(dKey); } catch {}
       toast('제출했어요'); SV.actId = null; history.replaceState(null, '', location.pathname); renderS();
     } catch (e) { $('#sErr').textContent = '제출하지 못했어요: ' + e.message + ' (쓴 글은 이 폰에 남아 있어요)'; btn.disabled = false; btn.textContent = '제출하기'; }
+  };
+}
+
+/* ── 학생: 모둠 공통 PDF ── */
+async function renderTeamBox(a, locked) {
+  const box = $('#teamIn'); if (!box) return;
+  const t = await teamOf(a.id, ME.no);
+  const me = n => n === ME.no ? `${n}(나)` : n;
+  if (t) {
+    const mine = t.leader === ME.no;
+    box.className = '';
+    box.innerHTML = `<div class="hint">${mine ? '내가 대표로 올린 모둠 자료예요.' : `<b>${esc(t.leader)}</b> 학생이 대표로 올린 모둠 자료예요. 모둠원은 보기만 할 수 있어요.`}</div>
+      ${(t.files || []).map(f => `<div class="file"><span class="ft">PDF</span>${esc(f.name)}<small>${f.pages ? f.pages + '쪽' : ''}</small></div>`).join('') || '<div class="hint">파일이 없어요.</div>'}
+      <div class="hint" style="margin-top:6px">모둠원: ${t.members.map(me).join(', ')}</div>
+      ${mine && !locked ? `<div class="row" style="margin-top:8px"><button class="btn sm" id="tEdit">파일·모둠원 바꾸기</button><button class="btn sm danger" id="tDel">모둠 자료 지우기</button></div>` : ''}`;
+    if (mine && !locked) {
+      $('#tEdit').onclick = () => teamEditor(a, t);
+      $('#tDel').onclick = async () => {
+        if (!confirm('모둠 자료를 지울까요? 모둠원 모두에게서 사라져요.')) return;
+        try { await deleteTeam(t); toast('지웠어요'); } catch (e) { toast('지우지 못했어요: ' + e.message); }
+        renderTeamBox(a, locked);
+      };
+    }
+    return;
+  }
+  box.className = '';
+  if (locked) { box.innerHTML = '<div class="hint">마감이 지나 올릴 수 없어요.</div>'; return; }
+  box.innerHTML = `<div class="hint">모둠 <b>대표 한 명만</b> 올려요. 대표가 모둠원을 고르면 모둠원 화면에도 자동으로 보여요.</div><button class="btn" id="tNew" style="margin-top:8px">모둠 대표로 올리기</button>`;
+  $('#tNew').onclick = () => teamEditor(a, null);
+}
+async function teamEditor(a, t) {
+  // 고를 수 있는 학생: 이 활동의 대상 반 중 내가 속한 반의 학생들
+  const mine = new Set(groupsOfStudent(ME.no).map(g => g.id));
+  const pool = [...new Set((a.groupIds || []).filter(id => mine.has(id)).flatMap(id => groupById(id)?.nos || []))].filter(n => n !== ME.no).sort();
+  const m = modal(`<h3>모둠 공통 PDF</h3>
+    <label class="f">모둠 PDF</label><div id="tfl"></div>
+    <div class="drop" id="tfd" role="button" tabindex="0">PDF 파일 고르기<small>PDF만 · ${MAX_FILE_MB}MB까지 · PPT는 'PDF로 저장'해서 올려 주세요</small></div>
+    <label class="f">모둠원 고르기 <span class="muted">(나 포함 ${MAX_TEAM}명까지 · 회색은 이미 다른 모둠에 들어간 학생)</span></label>
+    <div class="checks" id="tmem"><span class="hint">확인하는 중…</span></div>
+    <div id="tErr" class="prog" role="alert"></div>
+    <div class="mbtns"><button class="btn ghost" id="tX">취소</button><button class="btn dark" id="tOk">모둠 자료 올리기</button></div>`, { wide: true });
+  let files = (t?.files || []).slice(); const pending = [];
+  const draw = () => {
+    const el = m.querySelector('#tfl');
+    el.innerHTML = [...files.map((f, i) => `<div class="file"><span class="ft">PDF</span>${esc(f.name)}<small>${f.pages ? f.pages + '쪽' : ''}</small><button class="btn sm ghost" data-rm="${i}">빼기</button></div>`),
+      ...pending.map((f, i) => `<div class="file"><span class="ft">PDF</span>${esc(f.name)}<small>올릴 때 올라가요</small><button class="btn sm ghost" data-rp="${i}">빼기</button></div>`)].join('') || '<div class="hint">아직 고른 파일이 없어요.</div>';
+    el.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { files.splice(+b.dataset.rm, 1); draw(); });
+    el.querySelectorAll('[data-rp]').forEach(b => b.onclick = () => { pending.splice(+b.dataset.rp, 1); draw(); });
+  };
+  draw();
+  const add = fs => { for (const f of fs) { const e = checkPdf(f); if (e) { m.querySelector('#tErr').textContent = e; continue; } m.querySelector('#tErr').textContent = ''; pending.push(f); } draw(); };
+  const fd = m.querySelector('#tfd'); fd.onclick = async () => add(await pickFile('.pdf,application/pdf', true)); bindDrop(fd, add);
+  m.querySelector('#tX').onclick = () => m.remove();
+  // 다른 모둠에 든 학생 확인
+  const taken = {};
+  await Promise.all(pool.map(async n => { const mp = await teamMapOf(a.id, n); if (mp && mp.leader !== ME.no) taken[n] = mp.leader; }));
+  const cur = new Set(t?.members || []);
+  m.querySelector('#tmem').innerHTML = pool.length ? pool.map(n => taken[n]
+    ? `<label style="opacity:.45" title="${esc(taken[n])}의 모둠"><input type="checkbox" disabled> ${n} <span class="muted">${esc(taken[n])} 모둠</span></label>`
+    : `<label><input type="checkbox" value="${n}" ${cur.has(n) ? 'checked' : ''}> ${n}</label>`).join('') : '<span class="hint">같은 반 명단이 없어요. 선생님께 알려 주세요.</span>';
+  m.querySelector('#tOk').onclick = async () => {
+    const err = x => m.querySelector('#tErr').textContent = x;
+    const members = [ME.no, ...[...m.querySelectorAll('#tmem input:checked')].map(i => i.value)];
+    if (!files.length && !pending.length) return err('모둠 PDF를 골라 주세요.');
+    if (members.length < 2) return err('모둠원을 한 명 이상 골라 주세요.');
+    if (members.length > MAX_TEAM) return err(`모둠원은 나 포함 ${MAX_TEAM}명까지예요.`);
+    const btn = m.querySelector('#tOk'); btn.disabled = true;
+    try {
+      const up = [];
+      for (let i = 0; i < pending.length; i++) { btn.textContent = `파일 올리는 중… ${i + 1}/${pending.length}`; up.push(await uploadPdf(pending[i], a, ME.no)); }
+      btn.textContent = '저장하는 중…';
+      await saveTeam(a, ME.no, members, [...files, ...up], t);
+      for (const f of (t?.files || []).filter(f => !files.some(x => x.id === f.id))) { try { await callScript({ action: 'trash', id: f.id, no: ME.no }); } catch {} }
+      m.remove(); toast('모둠 자료를 올렸어요'); renderTeamBox(a, false);
+    } catch (e) {
+      const msg = /permission|insufficient/i.test(e.message) ? '방금 다른 모둠에 들어간 학생이 있거나 권한이 없어요. 창을 닫고 다시 해 주세요.' : e.message;
+      err('올리지 못했어요: ' + msg); btn.disabled = false; btn.textContent = '모둠 자료 올리기';
+    }
   };
 }
 </script>
