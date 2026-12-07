@@ -1,6 +1,8 @@
 /**
  * 활동 자료함 — 드라이브 연결용 Apps Script
- * 학생·선생님이 올린 PDF를 선생님 드라이브 '활동자료함' 폴더에 저장하고, 종합 PDF를 만들 때 꺼내 준다.
+ * 학생·선생님이 올린 PDF를 선생님 드라이브 '활동자료함/학년도/활동' 폴더에 저장하고, 종합 PDF를 만들 때 꺼내 준다.
+ * 버전 2 (2026-12): 학년도 폴더, 복사 파일 이름 지정
+ * 코드를 바꾼 뒤에는 '배포 > 배포 관리 > 연필(수정) > 버전: 새 버전 > 배포' — 웹 앱 주소는 그대로 유지된다.
  *
  * 배포: 배포 > 새 배포 > 유형 '웹 앱' / 다음 사용자 인증 정보로 실행: 나 / 액세스 권한: 모든 사용자
  * 요청마다 Firebase 로그인 표식(idToken)을 확인한다.
@@ -20,7 +22,7 @@ function doPost(e) {
     switch (b.action) {
       case 'ping':
         if (!who.teacher) throw new Error('선생님만 할 수 있어요.');
-        out = { folderName: root_().getName() };
+        out = { folderName: root_().getName(), version: 2 };
         break;
       case 'upload': {
         const no = String(b.no || '');
@@ -31,7 +33,7 @@ function doPost(e) {
         const head = Utilities.newBlob(bytes.slice(0, 5)).getDataAsString();
         if (head !== '%PDF-') throw new Error('PDF 파일만 올릴 수 있어요.');
         const name = no + '_' + String(b.name || 'file.pdf').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
-        const f = actFolder_(b.activityId, b.activityTitle).createFile(Utilities.newBlob(bytes, 'application/pdf', name));
+        const f = actFolder_(b.activityId, b.activityTitle, b.year).createFile(Utilities.newBlob(bytes, 'application/pdf', name));
         out = { id: f.getId(), url: f.getUrl() };
         break;
       }
@@ -53,8 +55,9 @@ function doPost(e) {
         if (!who.teacher) throw new Error('선생님만 할 수 있어요.');
         const src = DriveApp.getFileById(b.fileId);
         const no = String(b.no || '');
-        const f = src.makeCopy(no + '_' + src.getName(), actFolder_(b.activityId, b.activityTitle));
-        out = { id: f.getId(), url: f.getUrl(), name: src.getName(), mime: f.getMimeType() };
+        const nm = b.name && src.getMimeType() === 'application/pdf' ? String(b.name).replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) : src.getName();
+        const f = src.makeCopy(no + '_' + nm, actFolder_(b.activityId, b.activityTitle, b.year));
+        out = { id: f.getId(), url: f.getUrl(), name: no + '_' + nm, orig: src.getName(), mime: f.getMimeType() };
         break;
       }
       default:
@@ -98,24 +101,35 @@ function root_() {
   p.setProperty('ROOT_ID', f.getId());
   return f;
 }
-function actFolder_(activityId, title) {
+function yearFolder_(year) {
+  const y = String(year || '').replace(/\D/g, '');
+  if (!y) return root_();                                  // 예전 앱(학년도 안 보냄)은 맨 위 폴더에
+  const p = PropertiesService.getScriptProperties();
+  const key = 'YEAR_' + y;
+  const id = p.getProperty(key);
+  if (id) { try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (e) {} }
+  const it = root_().getFoldersByName(y);
+  const f = it.hasNext() ? it.next() : root_().createFolder(y);
+  p.setProperty(key, f.getId());
+  return f;
+}
+function actFolder_(activityId, title, year) {
   if (!activityId) throw new Error('활동이 없어요.');
   const p = PropertiesService.getScriptProperties();
   const key = 'ACT_' + activityId;
   const id = p.getProperty(key);
   if (id) { try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (e) {} }
-  const f = root_().createFolder(String(title || '활동').slice(0, 80) + ' (' + activityId + ')');
+  const f = yearFolder_(year).createFolder(String(title || '활동').slice(0, 80) + ' (' + activityId + ')');
   p.setProperty(key, f.getId());
   return f;
 }
-function inRoot_(file) {
+function inRoot_(file) {   // 활동자료함 아래(몇 단계든)에 있는 파일인지
   const rootId = root_().getId();
-  const parents = file.getParents();
-  while (parents.hasNext()) {
-    const pf = parents.next();
-    if (pf.getId() === rootId) return true;
-    const gp = pf.getParents();
-    while (gp.hasNext()) if (gp.next().getId() === rootId) return true;
+  let level = [file], depth = 0;
+  while (level.length && depth < 5) {
+    const next = [];
+    for (const x of level) { const ps = x.getParents(); while (ps.hasNext()) { const pf = ps.next(); if (pf.getId() === rootId) return true; next.push(pf); } }
+    level = next; depth++;
   }
   return false;
 }
