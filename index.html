@@ -467,7 +467,8 @@ async function teacherStart() {
   if (!(await loadCfg())) { CFG = { year: new Date().getFullYear(), scriptUrl: '', groups: [] }; await saveCfg(); UI.tab = '명단'; }
   await Promise.all([loadActs(), loadRoster()]);
   if (!CFG.groups.length) UI.tab = '명단';
-  renderT();
+  await renderT();
+  dueReminder().catch(e => console.warn(e));
 }
 function shell(inner, color) {
   const n = a => ACTS.filter(x => x.area === a).length;
@@ -656,11 +657,11 @@ async function closeAndArchive(act) {
   await saveAct(act);
   if (act.questions.length) await runArchive(act, true); else { toast('마감했어요'); renderArea(); }
 }
-async function runArchive(act, quiet = false) {
+async function runArchive(act, quiet = false, batch = false) {
   const nos = studentsOfAct(act);
   CUR_SUBS = await subsOfAct(act.id);
   const todo = archChanged(act, nos);
-  if (!todo.length) { if (!quiet) toast('보관할 새 내용이 없어요'); renderArea(); return; }
+  if (!todo.length) { if (!quiet) toast('보관할 새 내용이 없어요'); if (!batch) renderArea(); return { done: 0, fails: [] }; }
   const m = modal(`<h3>드라이브에 보관 중</h3><p class="hint">학생 ${todo.length}명의 글 답을 PDF로 만들어 올려요. 창을 닫지 말아 주세요.</p><div id="arProg" class="prog"></div>`);
   const prog = t => m.querySelector('#arProg').textContent = t;
   act.arch = act.arch || {};
@@ -679,8 +680,43 @@ async function runArchive(act, quiet = false) {
   }
   await saveAct(act);
   m.remove();
+  if (batch) return { done, fails };
   alert(`드라이브에 ${done}명 보관했어요.${fails.length ? `\n\n보관하지 못한 학생:\n${fails.join('\n')}` : ''}`);
   renderArea();
+}
+/* 선생님 화면을 열 때: 마감 날짜가 지났는데 아직 [마감하고 드라이브에 보관]을 안 누른 활동을 알려 준다 (하루 한 번) */
+async function dueReminder() {
+  if (RO() || !CFG.scriptUrl) return;
+  const list = ACTS.filter(a => isPast(a.due) && !a.closed && a.questions.length);
+  if (!list.length) return;
+  const key = 'sm_due_seen_' + today();
+  try { const seen = JSON.parse(localStorage.getItem(key) || '[]'); if (list.every(a => seen.includes(a.id))) return; } catch {}
+  const m = modal(`<h3>마감 날짜가 지난 활동 ${list.length}개</h3>
+    <p class="hint">학생 화면은 이미 잠겼어요. 드라이브에 학생별 글 답 PDF를 보관하려면 아래에서 활동을 고르고 [고른 활동 마감·보관하기]를 눌러 주세요. [나중에]를 누르면 오늘은 다시 묻지 않아요.</p>
+    <div>${list.map(a => `<label class="f" style="display:flex;gap:8px;align-items:center"><input type="checkbox" value="${a.id}" checked> <b>${esc(a.title)}</b> <span class="muted">${esc(actLabel(a))} · 마감 ${esc(fmtDue(a.due))}</span></label>`).join('')}</div>
+    <div id="drProg" class="prog"></div>
+    <div class="mbtns"><button class="btn ghost" id="drLater">나중에</button><button class="btn dark" id="drGo">고른 활동 마감·보관하기</button></div>`);
+  const seenToday = () => { try { localStorage.setItem(key, JSON.stringify(list.map(a => a.id))); } catch {} };
+  m.querySelector('#drLater').onclick = () => { seenToday(); m.remove(); toast('오늘은 다시 묻지 않아요. 활동 화면의 [마감하고 드라이브에 보관]으로 언제든 할 수 있어요.', 3600); };
+  m.querySelector('#drGo').onclick = async () => {
+    const ids = [...m.querySelectorAll('input:checked')].map(i => i.value);
+    if (!ids.length) return;
+    const btn = m.querySelector('#drGo'); btn.disabled = true; m.querySelector('#drLater').disabled = true;
+    const prog = t => m.querySelector('#drProg').textContent = t;
+    const res = [];
+    for (const [k, id] of ids.entries()) {
+      const a = ACTS.find(x => x.id === id); if (!a) continue;
+      prog(`${k + 1}/${ids.length} · ${a.title} 보관 중…`);
+      try {
+        a.closed = true; a.closedAt = Date.now(); a.reopen = a.reopen || []; await saveAct(a);
+        const r = await runArchive(a, true, true);
+        res.push(`${a.title}: ${r.done}명 보관${r.fails.length ? ` (실패 ${r.fails.length}명)` : ''}`);
+      } catch (e) { res.push(`${a.title}: 멈춤 (${e.message})`); }
+    }
+    seenToday(); m.remove();
+    alert(`마감·보관을 마쳤어요.\n\n${res.join('\n')}`);
+    renderT();
+  };
 }
 
 /* ── 활동 만들기·고치기 ── */
