@@ -197,9 +197,13 @@ h2,h3{font-family:var(--font-title)}
 body.ro .rw{display:none!important}
 .archline{font-size:13px;color:var(--ink-2);margin-top:6px}
 .howbox{margin-top:12px}
-.how{border:1px dashed var(--line);border-left:5px solid var(--brass);background:var(--paper);border-radius:6px;padding:10px 12px;font-size:13.5px;line-height:1.55}
-.how > b{display:block;font-family:var(--font-title);font-size:15px;margin-bottom:2px}
-.how.q{border-left-color:var(--t-진로)} .how.p{border-left-color:var(--stamp-blue)} .how.t{border-left-color:var(--t-동아리)}
+.how{border:1px solid var(--line);background:var(--paper);border-radius:6px;padding:10px 12px;font-size:13.5px;line-height:1.5}
+.how .hh{font-family:var(--font-title);font-weight:700;font-size:15px;margin-bottom:6px}
+.how .hh span{font-family:var(--font);font-weight:400;font-size:12px;color:var(--ink-2);margin-left:6px}
+.hw{display:grid;grid-template-columns:96px 120px 1fr;gap:8px;align-items:baseline;padding:6px 8px;border-radius:5px;color:var(--ink-2);opacity:.55}
+.hw.on{background:#fff;opacity:1;color:var(--ink);box-shadow:inset 4px 0 0 var(--stamp-blue)}
+.hw .hk{font-size:12px;font-weight:700}
+@media (max-width:560px){.hw{grid-template-columns:1fr}}
 .fq .opt{font-family:var(--font);font-size:11.5px;font-weight:700;border:1px solid var(--line);border-radius:99px;padding:1px 8px;margin-left:6px;color:var(--ink-2);vertical-align:2px}
 .fq .opt.need{border-color:var(--stamp);color:var(--stamp)}
 .fhint{margin:-2px 0 8px;font-size:12.5px;color:var(--ink-2)}
@@ -747,10 +751,10 @@ function editActivity(act, area) {
   m.querySelector('#aX').onclick = () => m.remove();
   const drawHow = () => {
     const hasQ = m.querySelector('#aQ').value.split('\n').some(x => x.trim()), team = m.querySelector('#aTF').checked;
-    m.querySelector('#aHow').innerHTML = hasQ
-      ? `<div class="how q"><b>✏️ 질문에 글로 답하기</b><span>학생은 질문 칸에 글로 답해요. 사진을 넣고 싶은 학생만 따로 써서 <b>PDF로 내도 돼요(선택)</b>.</span></div>`
-      : team ? `<div class="how t"><b>◎ 모둠 PDF만 받기</b><span>질문이 없고 모둠 공통 PDF를 켜서, 대표 학생이 모둠 PDF 하나만 올려요.</span></div>`
-      : `<div class="how p"><b>📄 PDF로 내기</b><span>질문이 없어서 학생은 <b>PDF 파일을 꼭</b> 올려요. 자유 발표·보고서처럼 형식 없이 받을 때예요.</span></div>`;
+    const row = (on, k, t, d) => `<div class="hw ${on ? 'on' : ''}"><span class="hk">${k}</span><b>${t}</b><span>${d}</span></div>`;
+    m.querySelector('#aHow').innerHTML = `<div class="how"><div class="hh">학생 제출 방식 <span>질문 칸에 따라 저절로 정해져요</span></div>
+      ${row(hasQ, '질문을 쓰면', '글로 답하기', '사진을 넣고 싶은 학생만 따로 써서 PDF로 내요(선택)')}
+      ${row(!hasQ, '질문을 비우면', team ? '모둠 PDF만 받기' : 'PDF 꼭 내기', team ? '대표 학생이 모둠 PDF 하나만 올려요' : '자유 발표·보고서처럼 형식 없이 PDF로 받아요')}</div>`;
   };
   m.querySelector('#aQ').addEventListener('input', drawHow); m.querySelector('#aTF').onchange = drawHow; drawHow();
   m.querySelector('#aImp').onclick = async () => {
