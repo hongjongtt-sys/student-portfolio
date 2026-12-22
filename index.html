@@ -196,6 +196,13 @@ h2,h3{font-family:var(--font-title)}
 .robar button{margin-left:auto;font:inherit;border:1px solid #c9a24a;background:#fff;border-radius:6px;padding:4px 10px;cursor:pointer}
 body.ro .rw{display:none!important}
 .archline{font-size:13px;color:var(--ink-2);margin-top:6px}
+.howbox{margin-top:12px}
+.how{border:1px dashed var(--line);border-left:5px solid var(--brass);background:var(--paper);border-radius:6px;padding:10px 12px;font-size:13.5px;line-height:1.55}
+.how > b{display:block;font-family:var(--font-title);font-size:15px;margin-bottom:2px}
+.how.q{border-left-color:var(--t-진로)} .how.p{border-left-color:var(--stamp-blue)} .how.t{border-left-color:var(--t-동아리)}
+.fq .opt{font-family:var(--font);font-size:11.5px;font-weight:700;border:1px solid var(--line);border-radius:99px;padding:1px 8px;margin-left:6px;color:var(--ink-2);vertical-align:2px}
+.fq .opt.need{border-color:var(--stamp);color:var(--stamp)}
+.fhint{margin:-2px 0 8px;font-size:12.5px;color:var(--ink-2)}
 </style>
 </head>
 <body>
@@ -546,7 +553,7 @@ async function renderArea() {
     const pct = nos.length ? Math.round((nStu + nT) / nos.length * 100) : 0;
     mid = `<div class="mid">
       <div class="head"><div><h2>${esc(act.title)}</h2>
-        <div class="meta">${esc(act.groupIds.map(id => groupById(id)?.name).filter(Boolean).join(', '))} · ${act.questions.length ? `질문 ${act.questions.length}개` : '질문 없음'}${act.needFile ? ' + PDF' : ''}${act.teamFile ? ` + 모둠 PDF (${new Set(Object.values(CUR_TEAMS)).size}모둠)` : ''}${act.due ? ` · 마감 ${fmtDue(act.due)}` : ''}${act.closed ? ' · <b>마감함</b>' : ''}</div>
+        <div class="meta">${esc(act.groupIds.map(id => groupById(id)?.name).filter(Boolean).join(', '))} · ${act.questions.length ? `질문 ${act.questions.length}개` : '질문 없음'}${act.needFile ? (act.questions.length ? ' + PDF 선택' : ' + PDF') : ''}${act.teamFile ? ` + 모둠 PDF (${new Set(Object.values(CUR_TEAMS)).size}모둠)` : ''}${act.due ? ` · 마감 ${fmtDue(act.due)}` : ''}${act.closed ? ' · <b>마감함</b>' : ''}</div>
         ${archLine(act, nos)}</div>
         <div class="sp"></div>
         <button class="btn rw" id="qrBtn">QR 띄우기</button><button class="btn rw" id="inBtn">자료 들이기</button>
@@ -733,14 +740,22 @@ function editActivity(act, area) {
     <label class="f" for="aQ">질문 (한 줄에 하나)</label>
     <textarea id="aQ" rows="6" placeholder="관심 있는 분야와 그 이유&#10;탐구한 내용&#10;새로 알게 된 점">${esc(a.questions.join('\n'))}</textarea>
     <div class="row" style="margin-top:6px"><button class="btn sm" id="aImp">질문지 올리기 (엑셀·PDF)</button><span class="hint">올리면 질문 후보가 위 칸에 들어가요. 확인하고 고쳐 주세요.</span></div>
-    <label class="f"><input type="checkbox" id="aF" ${a.needFile ? 'checked' : ''}> 개인 PDF 받기 (보고서·발표 자료)</label>
+    <div class="howbox" id="aHow"></div>
     <label class="f"><input type="checkbox" id="aTF" ${a.teamFile ? 'checked' : ''}> 모둠 공통 PDF 받기 <span class="muted">(대표 1명이 올리고 모둠원을 고르면 모둠원 모두에게 들어가요)</span></label>
     ${act && Object.keys(CUR_SUBS).length ? '<p class="warnline">이미 낸 학생이 있어요. 질문 순서를 바꾸면 기존 답과 질문이 어긋나니, 끝에 더하는 것만 권해요.</p>' : ''}
     <div class="mbtns">${act ? '<button class="btn danger" id="aDel">활동 지우기</button><div class="sp"></div>' : ''}<button class="btn ghost" id="aX">취소</button><button class="btn dark" id="aOk">저장</button></div>`, { wide: true });
   m.querySelector('#aX').onclick = () => m.remove();
+  const drawHow = () => {
+    const hasQ = m.querySelector('#aQ').value.split('\n').some(x => x.trim()), team = m.querySelector('#aTF').checked;
+    m.querySelector('#aHow').innerHTML = hasQ
+      ? `<div class="how q"><b>✏️ 질문에 글로 답하기</b><span>학생은 질문 칸에 글로 답해요. 사진을 넣고 싶은 학생만 따로 써서 <b>PDF로 내도 돼요(선택)</b>.</span></div>`
+      : team ? `<div class="how t"><b>◎ 모둠 PDF만 받기</b><span>질문이 없고 모둠 공통 PDF를 켜서, 대표 학생이 모둠 PDF 하나만 올려요.</span></div>`
+      : `<div class="how p"><b>📄 PDF로 내기</b><span>질문이 없어서 학생은 <b>PDF 파일을 꼭</b> 올려요. 자유 발표·보고서처럼 형식 없이 받을 때예요.</span></div>`;
+  };
+  m.querySelector('#aQ').addEventListener('input', drawHow); m.querySelector('#aTF').onchange = drawHow; drawHow();
   m.querySelector('#aImp').onclick = async () => {
     const f = await pickFile('.xlsx,.xls,.csv,.pdf,.txt'); if (!f) return;
-    try { const qs = await questionsFromFile(f); if (!qs.length) return toast('질문을 찾지 못했어요. 직접 입력해 주세요.'); m.querySelector('#aQ').value = qs.join('\n'); toast(`질문 ${qs.length}개를 찾았어요. 확인해 주세요.`); }
+    try { const qs = await questionsFromFile(f); if (!qs.length) return toast('질문을 찾지 못했어요. 직접 입력해 주세요.'); m.querySelector('#aQ').value = qs.join('\n'); drawHow(); toast(`질문 ${qs.length}개를 찾았어요. 확인해 주세요.`); }
     catch (e) { toast(e.message); }
   };
   if (act) m.querySelector('#aDel').onclick = async () => {
@@ -757,12 +772,11 @@ function editActivity(act, area) {
     a.groupIds = [...m.querySelectorAll('.checks input:checked')].map(i => i.value);
     a.due = m.querySelector('#aD').value;
     a.questions = m.querySelector('#aQ').value.split('\n').map(s => s.trim()).filter(Boolean);
-    a.needFile = m.querySelector('#aF').checked;
     a.teamFile = m.querySelector('#aTF').checked;
+    a.needFile = a.questions.length > 0 || !a.teamFile; // 질문이 있으면 PDF는 선택, 없으면 PDF 필수(모둠 PDF만 받는 활동은 빼고)
     if (!a.title) return toast('활동 이름을 써 주세요');
     if (area === '교과' && !a.subject) return toast('과목을 써 주세요');
     if (!a.groupIds.length) return toast('대상 반을 하나 이상 골라 주세요');
-    if (!a.questions.length && !a.needFile && !a.teamFile) return toast('질문을 쓰거나 PDF 받기를 켜 주세요');
     await setDoc(doc(db, 'sm_activities', a.id), a);
     const i = ACTS.findIndex(x => x.id === a.id); if (i >= 0) ACTS[i] = a; else ACTS.unshift(a);
     UI.actId = a.id; if (area === '교과') UI.subj = a.subject; m.remove(); toast('저장했어요'); renderT();
@@ -1296,7 +1310,7 @@ async function renderS() {
   const missed = acts.filter(a => !isDone(a) && isLocked(a, ME.no));
   const card = (a, kind) => {
     const s = MYSUBS[a.id], d = dday(a.due);
-    const what = [a.questions.length ? `질문 ${a.questions.length}개` : '', a.needFile ? 'PDF' : '', a.teamFile ? (MYTEAM[a.id] ? '모둠 PDF ✓' : '모둠 PDF') : ''].filter(Boolean).join(' + ');
+    const what = [a.questions.length ? `질문 ${a.questions.length}개` : '', a.needFile ? (a.questions.length ? 'PDF 선택' : 'PDF') : '', a.teamFile ? (MYTEAM[a.id] ? '모둠 PDF ✓' : '모둠 PDF') : ''].filter(Boolean).join(' + ');
     const sub = kind === 'todo' ? `${what}${a.due ? ` · <span class="due">${d === 0 ? '오늘 마감' : 'D-' + d} (${a.due.slice(5).replace('-', '/')})</span>` : ''}`
       : kind === 'done' ? (s ? `${fmtAt(s.at)} ${s.by === 'teacher' ? '선생님이 올림' : '제출'}` : `모둠 자료 제출됨 · 대표 ${MYTEAM[a.id].leader}`) + (isLocked(a, ME.no) ? ' · 마감됨' : ' · 마감 전까지 고칠 수 있어요')
       : '마감됨 · 안 냄';
@@ -1325,7 +1339,7 @@ function renderSForm(a) {
       ${s ? `<p class="warnline" style="margin-top:10px">${fmtAt(s.at)}에 ${s.by === 'teacher' ? '선생님이 올려 둔' : '낸'} 자료가 있어요.${locked ? '' : ' 고친 뒤 다시 제출하면 바뀌어요.'}</p>` : ''}
       ${locked ? '<p class="warnline" style="margin-top:10px">마감이 지나서 고칠 수 없어요.</p>' : ''}
       <div style="margin-top:12px">${a.questions.map((q, i) => `<div class="fq"><label for="sa${i}"><i>${i + 1}</i>${esc(q)}</label><textarea id="sa${i}" ${locked ? 'readonly' : ''} placeholder="여기에 써요">${esc(answers[i])}</textarea></div>`).join('')}
-      ${a.needFile ? `<div class="fq"><label><i>+</i>PDF 파일</label><div id="fl"></div>
+      ${a.needFile ? `<div class="fq"><label><i>+</i>${a.questions.length ? 'PDF 파일 <span class="opt">선택</span>' : 'PDF 파일 <span class="opt need">꼭 내기</span>'}</label>${a.questions.length ? '<p class="fhint">위 질문에 글로 답하면 돼요. 사진을 넣고 싶으면 따로 써서 PDF로 내도 돼요.</p>' : '<p class="fhint">형식은 자유예요. 만든 보고서·발표 자료를 PDF로 올려 주세요.</p>'}<div id="fl"></div>
         ${locked ? '' : `<div class="drop" id="fd" role="button" tabindex="0">PDF 파일 고르기<small>PDF만 올릴 수 있어요 · 한글·PPT는 'PDF로 저장', 사진은 'PDF로 인쇄'해서 올려 주세요 · ${MAX_FILE_MB}MB까지</small></div>`}</div>` : ''}
       ${a.teamFile ? `<div class="fq"><label><i>◎</i>모둠 공통 PDF</label><div id="teamIn" class="hint">불러오는 중…</div></div>` : ''}</div>
       ${locked || teamOnly(a) ? '' : '<button class="submit" id="sGo">제출하기</button><div class="saved" id="sv">쓰던 글은 이 폰에 자동 저장돼요</div>'}
